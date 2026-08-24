@@ -202,9 +202,27 @@ class KubeRayProvider(ICloudInstanceProvider):
                 )
                 return
 
-            self._submit_scale_request(scale_request)
-            # Only add to processed requests if successful
-            self._requests.add(request_id)
+            replica_increases = self._submit_scale_request(scale_request)
+            unfulfilled_shape = {
+                node_type: count - min(count, replica_increases.get(node_type, 0))
+                for node_type, count in shape.items()
+                if replica_increases.get(node_type, 0) < count
+            }
+            if unfulfilled_shape:
+                self._add_launch_errors(
+                    unfulfilled_shape,
+                    request_id,
+                    details=(
+                        "The RayCluster replica count could not be increased enough "
+                        "to satisfy the launch request. Check maxReplicas and "
+                        "numOfHosts for the affected worker groups."
+                    ),
+                )
+
+            # A partially fulfilled request must not submit its successful replica
+            # increase again. A fully rejected request remains retryable.
+            if replica_increases or not unfulfilled_shape:
+                self._requests.add(request_id)
 
         except Exception as e:
             logger.exception(f"Error launching nodes: {scale_request or 'N/A'}")
@@ -350,7 +368,7 @@ class KubeRayProvider(ICloudInstanceProvider):
 
     def _submit_scale_request(
         self, scale_request: "KubeRayProvider.ScaleRequest"
-    ) -> None:
+    ) -> Dict[NodeType, int]:
         """Submits a scale request to the Kubernetes API server.
 
         This method will convert the scale request to patches and submit the patches
@@ -359,12 +377,17 @@ class KubeRayProvider(ICloudInstanceProvider):
         Args:
             scale_request: The scale request.
 
+        Returns:
+            The worker-count increase represented by the submitted replica patch,
+            keyed by node type.
+
         Raises:
             Exception: An exception is raised if the Kubernetes API server returns an
                 error.
         """
         # Get the current ray cluster spec.
         patch_payload = []
+        replica_increases = {}
 
         raycluster = self.ray_cluster
 
@@ -383,12 +406,17 @@ class KubeRayProvider(ICloudInstanceProvider):
                 )
                 target_replicas = group_max_replicas
             # Check if we need to change the target count.
-            if target_replicas == _worker_group_replicas(raycluster, group_index):
+            current_replicas = _worker_group_replicas(raycluster, group_index)
+            if target_replicas == current_replicas:
                 # No patch required.
                 continue
             # Need to patch replica count. Format the patch and add it to the payload.
             patch = worker_replica_patch(group_index, target_replicas)
             patch_payload.append(patch)
+            if target_replicas > current_replicas:
+                replica_increases[node_type] = (
+                    target_replicas - current_replicas
+                ) * group_num_of_hosts
 
         # Maps node_type to nodes to delete for that group.
         for (
@@ -413,10 +441,11 @@ class KubeRayProvider(ICloudInstanceProvider):
 
         if len(patch_payload) == 0:
             # No patch required.
-            return
+            return replica_increases
 
         logger.info(f"Submitting a scale request: {scale_request}")
         self._patch(f"rayclusters/{self._cluster_name}", patch_payload)
+        return replica_increases
 
     def _add_launch_errors(
         self,
